@@ -40,7 +40,7 @@ This copy is connected to the `miles-broker` Supabase project, shared to stay on
 
 The browser key can only call the schema's functions. The tables have row level security on, no policies and no grants, so nothing reads or writes them directly. Each published app keeps a random secret in the browser that made it, and only that secret can update or unpublish it. Cloud data is public to anyone who has the app, with limits of 5,000 keys per app and 100 KB per value. There is no rate limiting, so don't use it for anything sensitive.
 
-A published link is only reachable by others once Kiln itself is hosted somewhere public; on `localhost` it only opens on your machine.
+Kiln is hosted on Vercel at https://kiln-eight-bay.vercel.app (free Hobby plan, deployed from this repo's `main` branch). Links published from there work for anyone. Links published from `localhost` only open on your machine. `.vercelignore` keeps local and setup files off the live site.
 
 ## Run locally
 
