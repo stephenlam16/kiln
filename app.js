@@ -1,6 +1,8 @@
 const ANTHROPIC_SDK = "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.9.0/+esm";
 const GOOGLE_SDK = "https://cdn.jsdelivr.net/npm/@google/genai@3.4.0/+esm";
 
+import { cloudReady, rpc, randomId, withRuntime } from "./runtime.js";
+
 const $ = (id) => document.getElementById(id);
 const STORE = "kiln.projects.v1";
 const CLAUDE_MODEL = "claude-opus-5-5";
@@ -212,11 +214,37 @@ function renderVersions() {
 function showVersion(i) {
   viewIdx = i;
   const html = cur.versions[i];
-  $("preview").srcdoc = html ||
+  hideError();
+  $("preview").srcdoc = html ? withRuntime(html, appIdFor(cur)) :
     `<div style="font:15px system-ui;color:#6b726b;display:flex;height:100vh;align-items:center;justify-content:center;text-align:center;padding:24px">Your app will appear here.</div>`;
   $("code").textContent = html || "";
   $("verSel").value = i;
+  renderPublish();
 }
+
+/* Each project has its own id for Kiln Cloud data, shared by the preview and the published app. */
+function appIdFor(p) {
+  if (!p.appId) { p.appId = randomId(16); saveProjects(); }
+  return p.appId;
+}
+
+/* ---------- Runtime errors from the preview ---------- */
+let lastError = "";
+function hideError() { lastError = ""; $("errBar").hidden = true; }
+window.addEventListener("message", (e) => {
+  if (e.source !== $("preview").contentWindow || e.data?.kiln !== "error" || busy || !cur) return;
+  if (lastError) return; // keep the first error; later ones are usually caused by it
+  lastError = String(e.data.message || "Unknown error").slice(0, 600);
+  $("errText").textContent = lastError;
+  $("errText").title = lastError;
+  $("errBar").hidden = false;
+});
+$("fixBtn").onclick = () => {
+  const err = lastError;
+  hideError();
+  if (err) send(`The preview shows this JavaScript error: "${err}". Find the cause and fix it without changing anything else.`);
+};
+$("errClose").onclick = hideError;
 function setPane(p) {
   $("studio").dataset.pane = p;
   $("mChat").setAttribute("aria-pressed", p === "chat");
@@ -228,6 +256,8 @@ function setBusy(b) {
   $("homeGo").disabled = b;
   $("stopBtn").hidden = !b;
   $("overlay").hidden = !b;
+  $("pubBtn").disabled = b;
+  if (b) hideError();
   $("sugg").hidden = b || !(cur && (cur.suggestions || []).length);
 }
 
@@ -243,7 +273,14 @@ Output rules (follow exactly):
 App constraints:
 - One file: CSS in <style>, JS in <script>. No build step and no npm imports. Tailwind via <script src="https://cdn.tailwindcss.com"></script> and libraries from cdnjs or jsDelivr (pinned versions) are fine.
 - It runs in a sandboxed iframe with no same-origin access: localStorage may throw, so wrap any use in try/catch. Do not depend on external APIs or images that need keys; draw visuals with CSS, inline SVG or canvas.
-- Make it genuinely functional with realistic sample content, responsive down to 375px wide, with a considered visual design (clear typography, generous spacing, a coherent palette). Avoid generic purple gradients.`;
+- Make it genuinely functional with realistic sample content, responsive down to 375px wide, with a considered visual design (clear typography, generous spacing, a coherent palette). Avoid generic purple gradients.` +
+(cloudReady ? `
+
+Cloud data (Kiln Cloud):
+- The page already has window.kiln.db, a key-value store shared by everyone who opens the app, on every device. Do not define it yourself. Methods, all async: get(key) resolves to the value or null; set(key, value) stores any JSON value; list(prefix) resolves to [{key, value}] sorted by key (max 1000); remove(key).
+- Use it only when the app needs data shared between people or devices (guestbooks, leaderboards, polls, shared lists, sign-ups) or when the user asks to save data online. For personal data, use localStorage in try/catch.
+- Give each record its own key with a prefix (for example "entry:" + Date.now() + random suffix) instead of rewriting one big array, so people adding at the same time don't overwrite each other. Values are public; never store passwords or private details.
+- Calls can fail or be slow: show a loading state, catch errors and show a friendly message, and refresh with list() after writes.` : "");
 
 function buildMessages(userText) {
   // History is the earlier requests and Kiln's summaries, not the old code.
@@ -603,10 +640,82 @@ $("dlBtn").onclick = () => {
   const html = cur?.versions[viewIdx];
   if (!html) return;
   const name = (cur.name || "app").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "app";
-  const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+  const url = URL.createObjectURL(new Blob([withRuntime(html, appIdFor(cur))], { type: "text/html" }));
   const a = Object.assign(document.createElement("a"), { href: url, download: name + ".html" });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+/* ---------- Publish ---------- */
+const pubUrl = (p) => new URL("app.html?id=" + p.pub.id, location.href).href;
+function renderPublish() {
+  if (!cur) return;
+  const live = Boolean(cur.pub?.published);
+  $("pubBtn").dataset.live = live;
+  $("pubLabel").textContent = live ? "Published" : "Publish";
+  $("pubBtn").title = live ? "Published as version " + cur.pub.version : "Give this app a public link";
+}
+function syncPubDialog(status = "") {
+  const live = Boolean(cur.pub?.published);
+  const hasVersion = cur.versions[viewIdx] != null;
+  $("pubTitle").textContent = live ? "Your app is live" : "Publish this app";
+  $("pubIntro").hidden = live;
+  $("pubLive").hidden = !live;
+  $("pubRemove").hidden = !live;
+  if (live) {
+    $("pubUrl").value = pubUrl(cur);
+    $("pubOpen").href = pubUrl(cur);
+    $("pubMeta").textContent = "Showing version " + cur.pub.version + " · updated " + ago(cur.pub.at);
+  }
+  const same = live && cur.pub.version === viewIdx + 1;
+  $("pubGo").textContent = live ? (same ? "Up to date" : "Update to v" + (viewIdx + 1)) : "Publish v" + (viewIdx + 1);
+  $("pubGo").disabled = !cloudReady || !hasVersion || same;
+  $("pubStatus").textContent = status ||
+    (!cloudReady ? "Publishing needs Kiln Cloud. Add your Supabase project to config.js (see the README)."
+      : !hasVersion ? "Build a version first." : "");
+}
+$("pubBtn").onclick = () => {
+  if (!cur) return;
+  syncPubDialog();
+  $("pubDlg").showModal();
+};
+$("pubGo").onclick = async () => {
+  const html = cur.versions[viewIdx];
+  if (!html || !cloudReady) return;
+  const p = cur;
+  p.pub ||= { id: randomId(10), secret: randomId(32) };
+  $("pubGo").disabled = true;
+  $("pubStatus").textContent = "Publishing…";
+  try {
+    await rpc("publish_app", { p_id: p.pub.id, p_secret: p.pub.secret, p_app_id: appIdFor(p), p_title: p.name || "Kiln app", p_html: html });
+    Object.assign(p.pub, { published: true, version: viewIdx + 1, at: Date.now() });
+    saveProjects();
+    renderPublish();
+    syncPubDialog("Published. Anyone with the link can open it.");
+  } catch (e) {
+    console.error(e);
+    syncPubDialog(e.status === 403 || /not allowed/.test(e.message) ? "This link belongs to another copy of the project, so it can't be updated from here."
+      : /Failed to fetch/.test(e.message) ? "Couldn't reach Kiln Cloud. Check your connection and try again."
+      : "Publishing failed: " + e.message);
+  }
+};
+$("pubCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("pubUrl").value); $("pubCopy").textContent = "Copied"; }
+  catch { $("pubUrl").select(); $("pubCopy").textContent = "Selected"; }
+  setTimeout(() => { $("pubCopy").textContent = "Copy"; }, 1600);
+};
+$("pubRemove").onclick = async () => {
+  if (!confirm("Unpublish this app? The link will stop working for everyone. Its saved data is kept.")) return;
+  $("pubStatus").textContent = "Unpublishing…";
+  try {
+    await rpc("unpublish_app", { p_id: cur.pub.id, p_secret: cur.pub.secret });
+    cur.pub.published = false;
+    saveProjects();
+    renderPublish();
+    syncPubDialog("Unpublished. Publishing again brings back the same link.");
+  } catch (e) {
+    syncPubDialog("Couldn't unpublish: " + e.message);
+  }
 };
 
 renderHome();
