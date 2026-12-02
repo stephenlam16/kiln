@@ -334,7 +334,16 @@ async function runClaude({ apiKey, messages, signal, onDelta, onReset }) {
   }
 }
 
-async function runGemini({ apiKey, messages, signal, onDelta }) {
+// Waits ms, or rejects early if the user presses Stop.
+const wait = (ms, signal) => new Promise((resolve, reject) => {
+  const t = setTimeout(resolve, ms);
+  signal.addEventListener("abort", () => { clearTimeout(t); reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }, { once: true });
+});
+
+// Google returns 500/503 when a model is overloaded; these usually clear within seconds.
+const GEMINI_RETRY_DELAYS = [2000, 5000, 10000, 20000];
+
+async function runGemini({ apiKey, messages, signal, onDelta, onReset, onStatus }) {
   const { GoogleGenAI, ApiError } = await import(GOOGLE_SDK);
   const ai = new GoogleGenAI({ apiKey });
   const model = getGeminiModel();
@@ -342,20 +351,38 @@ async function runGemini({ apiKey, messages, signal, onDelta }) {
   let text = "";
   let finish = null;
   try {
-    const response = await ai.models.generateContentStream({
-      model,
-      contents,
-      config: { systemInstruction: RULES, abortSignal: signal },
-    });
-    for await (const chunk of response) {
-      const t = chunk.text;
-      if (t) { text += t; onDelta(t); }
-      finish = chunk.candidates?.[0]?.finishReason || finish;
-      if (chunk.promptFeedback?.blockReason) finish = "SAFETY";
+    for (let attempt = 0; ; attempt++) {
+      text = "";
+      finish = null;
+      try {
+        const response = await ai.models.generateContentStream({
+          model,
+          contents,
+          config: { systemInstruction: RULES, abortSignal: signal },
+        });
+        for await (const chunk of response) {
+          const t = chunk.text;
+          if (t) { text += t; onDelta(t); }
+          finish = chunk.candidates?.[0]?.finishReason || finish;
+          if (chunk.promptFeedback?.blockReason) finish = "SAFETY";
+        }
+        break;
+      } catch (e) {
+        const busyError = e instanceof ApiError && [500, 502, 503, 504].includes(e.status);
+        if (!busyError || signal.aborted || attempt >= GEMINI_RETRY_DELAYS.length) throw e;
+        if (text) onReset(); // start the answer over cleanly
+        const secs = GEMINI_RETRY_DELAYS[attempt] / 1000;
+        onStatus(`Gemini is busy. Retrying in ${secs}s (try ${attempt + 2} of ${GEMINI_RETRY_DELAYS.length + 1})…`);
+        await wait(GEMINI_RETRY_DELAYS[attempt], signal);
+        onStatus(null);
+      }
     }
   } catch (e) {
     if (signal.aborted || e?.name === "AbortError") throw new UserFacingError("Stopped.");
     if (e instanceof ApiError) {
+      if ([500, 502, 503, 504].includes(e.status)) {
+        throw new UserFacingError(`Gemini's servers are overloaded right now (${e.status}), even after ${GEMINI_RETRY_DELAYS.length} retries. Wait a minute and try again, or switch to another model under API key.`);
+      }
       const msg = String(e.message || "");
       if (e.status === 400 && /api key/i.test(msg)) throw new UserFacingError("Your Google API key was rejected. Check it under API key.");
       if (e.status === 403) throw new UserFacingError("This Google API key isn't allowed to use the Gemini API. Make sure it comes from Google AI Studio.");
@@ -395,6 +422,12 @@ async function send(text) {
     const result = await run({
       apiKey, messages, signal: ctl.signal,
       onReset: () => { streamed = ""; },
+      onStatus: (msg) => {
+        const base = cur.versions.length ? "Applying changes…" : "Building your app…";
+        $("overlayText").textContent = msg || base;
+        ai.text = msg || "Thinking…";
+        renderMsgs();
+      },
       onDelta: (delta) => {
       streamed += delta;
       const now = performance.now();
