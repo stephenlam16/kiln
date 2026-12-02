@@ -1,0 +1,463 @@
+import Anthropic from "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.9.0/+esm";
+
+const $ = (id) => document.getElementById(id);
+const STORE = "kiln.projects.v1";
+const KEY_STORE = "kiln.apiKey";
+const MODEL = "claude-opus-5-5";
+
+/* ---------- Storage (every access guarded: private windows can throw) ---------- */
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch { return false; } },
+  del(k) { try { localStorage.removeItem(k); } catch {} },
+};
+const getKey = () => store.get(KEY_STORE) || "";
+
+/* ---------- Example project ---------- */
+const SAMPLE_HTML = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Focus Timer</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0}
+.card{text-align:center;padding:40px 48px;border-radius:24px;background:#1e293b;box-shadow:0 30px 60px -30px #000}
+h1{margin:0 0 4px;font-size:14px;letter-spacing:.2em;text-transform:uppercase;color:#94a3b8}
+.t{font-size:88px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+.row{display:flex;gap:10px;justify-content:center;margin-top:12px}
+button{border:0;border-radius:12px;padding:10px 18px;font-size:15px;font-weight:600;cursor:pointer;background:#334155;color:#e2e8f0}
+button.go{background:#f97316;color:#111}
+.modes button{background:none;color:#94a3b8;padding:6px 10px}.modes button.on{color:#fff;text-decoration:underline}
+</style></head><body>
+<div class="card"><h1>Focus Timer</h1>
+<div class="modes row"><button class="on" data-m="25">Focus</button><button data-m="5">Short break</button><button data-m="15">Long break</button></div>
+<div class="t" id="t">25:00</div>
+<div class="row"><button class="go" id="go">Start</button><button id="reset">Reset</button></div></div>
+<script>
+let total=1500,left=1500,timer=null;const t=document.getElementById('t'),go=document.getElementById('go');
+const show=()=>{t.textContent=String(Math.floor(left/60)).padStart(2,'0')+':'+String(left%60).padStart(2,'0')};
+go.onclick=()=>{if(timer){clearInterval(timer);timer=null;go.textContent='Start';return}
+timer=setInterval(()=>{left=Math.max(0,left-1);show();if(!left){clearInterval(timer);timer=null;go.textContent='Start'}},1000);go.textContent='Pause'};
+document.getElementById('reset').onclick=()=>{left=total;show()};
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{document.querySelector('.on').classList.remove('on');b.classList.add('on');total=left=b.dataset.m*60;show()});
+<\/script></body></html>`;
+
+const SAMPLE = {
+  id: "sample", name: "Focus Timer", example: true, updated: Date.parse("2026-12-01T10:00:00Z"),
+  versions: [SAMPLE_HTML],
+  messages: [
+    { role: "user", text: "A pomodoro focus timer with focus, short break and long break modes" },
+    { role: "ai", text: "Built a dark, single-card focus timer with three modes, start/pause and reset.", version: 0 },
+  ],
+  suggestions: ["Add a progress ring around the time", "Play a chime when the timer ends", "Track completed sessions today"],
+};
+
+const IDEAS = [
+  "A habit tracker with a weekly heatmap and streaks",
+  "A recipe scaler that converts cups to grams",
+  "A split-the-bill calculator with tip presets",
+  "A kanban board with drag and drop",
+  "A landing page for a neighborhood bakery",
+  "A typing speed test with WPM results",
+];
+
+/* ---------- State ---------- */
+let projects = loadProjects();
+let cur = null;      // open project
+let viewIdx = 0;     // version on screen
+let stream = null;   // running Claude stream
+let busy = false;
+
+function loadProjects() {
+  try { const p = JSON.parse(store.get(STORE) || "[]"); if (Array.isArray(p)) return p; } catch {}
+  return [];
+}
+function saveProjects() {
+  if (!store.set(STORE, JSON.stringify(projects))) console.warn("Kiln: could not save projects (storage full or blocked)");
+}
+const allProjects = () => [...projects].sort((a, b) => b.updated - a.updated).concat([SAMPLE]);
+
+function ago(t) {
+  const s = (Date.now() - t) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return new Date(t).toLocaleDateString();
+}
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+/* ---------- Home ---------- */
+function renderHome() {
+  $("crumb").textContent = "";
+  $("studioBtns").hidden = true;
+  $("home").hidden = false;
+  $("studio").hidden = true;
+  $("keyNotice").hidden = !!getKey();
+
+  const ideas = $("ideas");
+  ideas.textContent = "";
+  for (const i of IDEAS) {
+    const b = el("button", "chip", i);
+    b.type = "button";
+    b.onclick = () => { $("homeInput").value = i; $("homeInput").focus(); };
+    ideas.append(b);
+  }
+
+  const grid = $("projects");
+  grid.textContent = "";
+  const list = allProjects();
+  $("projCount").textContent = list.length + (list.length === 1 ? " project" : " projects");
+  for (const p of list) {
+    const c = el("button", "card");
+    c.type = "button";
+    const th = el("div", "thumb");
+    const f = document.createElement("iframe");
+    f.setAttribute("sandbox", "");
+    f.setAttribute("tabindex", "-1");
+    f.setAttribute("aria-hidden", "true");
+    f.srcdoc = p.versions[p.versions.length - 1] || "";
+    th.append(f);
+    const b = el("div", "card-b");
+    const n = el("b", null, p.name || "Untitled");
+    if (p.example) n.append(el("span", "tag", "Example"));
+    const count = p.versions.length + " version" + (p.versions.length === 1 ? "" : "s");
+    b.append(n, el("span", null, count + " · " + ago(p.updated)));
+    c.append(th, b);
+    c.onclick = () => openProject(p);
+    grid.append(c);
+  }
+}
+
+/* ---------- Studio ---------- */
+function openProject(p) {
+  if (p.example) {
+    // Editing the example makes your own copy of it.
+    p = structuredClone(p);
+    p.id = "p" + Date.now();
+    p.example = false;
+    p.updated = Date.now();
+    projects.push(p);
+    saveProjects();
+  }
+  cur = p;
+  viewIdx = p.versions.length - 1;
+  $("home").hidden = true;
+  $("studio").hidden = false;
+  $("studioBtns").hidden = false;
+  renderCrumb(); renderMsgs(); renderVersions(); showVersion(viewIdx);
+  setPane(window.innerWidth <= 820 && p.versions.length ? "preview" : "chat");
+}
+function renderCrumb() {
+  const c = $("crumb");
+  c.textContent = "Projects / ";
+  c.append(el("b", null, cur.name || "New app"));
+}
+function renderMsgs() {
+  const m = $("msgs");
+  m.textContent = "";
+  for (const msg of cur.messages) m.append(msgEl(msg));
+  m.scrollTop = m.scrollHeight;
+  const s = $("sugg");
+  s.textContent = "";
+  for (const t of cur.suggestions || []) {
+    const b = el("button", "chip", t);
+    b.type = "button";
+    b.onclick = () => send(t);
+    s.append(b);
+  }
+  s.hidden = busy || !(cur.suggestions || []).length;
+}
+function msgEl(msg) {
+  const w = el("div", "msg " + msg.role);
+  w.append(el("div", "who", msg.role === "user" ? "You" : "Kiln"), el("div", "body", msg.text || ""));
+  if (msg.role === "ai" && (msg.version != null || msg.state)) {
+    const v = el("div", "ver" + (msg.state ? " " + msg.state : ""));
+    v.append(el("span", "dot"));
+    if (msg.state === "building") {
+      v.append(el("span", null, "Writing code… "), el("span", "mono", (msg.lines || 0) + " lines"));
+    } else if (msg.state === "failed") {
+      v.append(el("span", null, msg.err || "No version was made"));
+    } else {
+      v.append(el("span", null, "Version " + (msg.version + 1)));
+      const b = el("button", null, msg.version === viewIdx ? "Showing" : "View");
+      b.type = "button";
+      b.disabled = msg.version === viewIdx;
+      b.onclick = () => { showVersion(msg.version); renderMsgs(); };
+      v.append(b);
+    }
+    w.append(v);
+  }
+  return w;
+}
+function renderVersions() {
+  const s = $("verSel");
+  s.textContent = "";
+  if (!cur.versions.length) { s.append(new Option("—", "")); s.disabled = true; return; }
+  s.disabled = false;
+  cur.versions.forEach((_, i) => s.append(new Option("v" + (i + 1) + (i === cur.versions.length - 1 ? " (latest)" : ""), i)));
+  s.value = viewIdx;
+}
+function showVersion(i) {
+  viewIdx = i;
+  const html = cur.versions[i];
+  $("preview").srcdoc = html ||
+    `<div style="font:15px system-ui;color:#6b726b;display:flex;height:100vh;align-items:center;justify-content:center;text-align:center;padding:24px">Your app will appear here.</div>`;
+  $("code").textContent = html || "";
+  $("verSel").value = i;
+}
+function setPane(p) {
+  $("studio").dataset.pane = p;
+  $("mChat").setAttribute("aria-pressed", p === "chat");
+  $("mPrev").setAttribute("aria-pressed", p === "preview");
+}
+function setBusy(b) {
+  busy = b;
+  $("sendBtn").disabled = b;
+  $("homeGo").disabled = b;
+  $("stopBtn").hidden = !b;
+  $("overlay").hidden = !b;
+  $("sugg").hidden = b || !(cur && (cur.suggestions || []).length);
+}
+
+/* ---------- Generation ---------- */
+const RULES = `You are Kiln, an expert front-end engineer who builds small, polished, working web apps from a description.
+
+Output rules (follow exactly):
+1. First line: "TITLE: " followed by a 2-4 word name for the app.
+2. Then 1-3 plain sentences telling the user what you built or changed. No markdown headings, no bullet lists.
+3. Then the COMPLETE app as ONE self-contained HTML document inside a single \`\`\`html code fence. Always return the full file, never a diff or partial snippet.
+4. After the fence, one final line: "NEXT: " followed by three short follow-up ideas separated by " | ".
+
+App constraints:
+- One file: CSS in <style>, JS in <script>. No build step and no npm imports. Tailwind via <script src="https://cdn.tailwindcss.com"></script> and libraries from cdnjs or jsDelivr (pinned versions) are fine.
+- It runs in a sandboxed iframe with no same-origin access: localStorage may throw, so wrap any use in try/catch. Do not depend on external APIs or images that need keys; draw visuals with CSS, inline SVG or canvas.
+- Make it genuinely functional with realistic sample content, responsive down to 375px wide, with a considered visual design (clear typography, generous spacing, a coherent palette). Avoid generic purple gradients.`;
+
+function buildMessages(userText) {
+  // History is the earlier requests and Kiln's summaries, not the old code.
+  let hist = cur.messages
+    .filter((m) => m.text && m.state !== "building")
+    .slice(-10)
+    .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.text }));
+  while (hist.length && hist[0].role !== "user") hist.shift();
+
+  const base = cur.versions[viewIdx];
+  const last = base
+    ? `Current app code (version ${viewIdx + 1}):\n\`\`\`html\n${base}\n\`\`\`\n\nRequested change: ${userText}\n\nReturn the full updated file following the output rules.`
+    : `Build this app: ${userText}`;
+
+  // Merge consecutive turns with the same role so the conversation alternates.
+  const out = [];
+  for (const t of [...hist, { role: "user", content: last }]) {
+    const prev = out[out.length - 1];
+    if (prev && prev.role === t.role) prev.content += "\n\n" + t.content;
+    else out.push({ ...t });
+  }
+  return out;
+}
+
+function parse(text) {
+  const out = { title: null, summary: "", html: null, partialHtml: null, next: [] };
+  const tm = text.match(/^\s*TITLE:\s*(.+)$/m);
+  if (tm) out.title = tm[1].trim().slice(0, 60);
+  const open = text.search(/```html/i);
+  out.summary = (open >= 0 ? text.slice(0, open) : text).replace(/^\s*TITLE:.*$/m, "").trim();
+  if (open >= 0) {
+    const startCode = text.indexOf("\n", open) + 1;
+    const close = text.indexOf("```", startCode);
+    if (close >= 0) {
+      out.html = text.slice(startCode, close).trim();
+      const after = text.slice(close + 3);
+      const nm = after.match(/NEXT:\s*(.+)/);
+      if (nm) out.next = nm[1].split("|").map((s) => s.trim()).filter(Boolean).slice(0, 3);
+      const extra = after.replace(/NEXT:[\s\S]*$/, "").trim();
+      if (extra && !out.summary) out.summary = extra;
+    } else {
+      out.partialHtml = text.slice(startCode);
+    }
+  }
+  return out;
+}
+
+// Text of the final answer. If a fallback model took over mid-answer,
+// keep only what came after the last switch point.
+function finalText(message) {
+  let text = "";
+  for (const block of message.content) {
+    if (block.type === "fallback") text = "";
+    else if (block.type === "text") text += block.text;
+  }
+  return text;
+}
+
+function errorCopy(e) {
+  if (e instanceof Anthropic.APIUserAbortError) return "Stopped.";
+  if (e instanceof Anthropic.AuthenticationError) return "Your API key was rejected. Check it under API key.";
+  if (e instanceof Anthropic.PermissionDeniedError) return "This API key doesn't have access to that model.";
+  if (e instanceof Anthropic.RateLimitError) return "Rate limit reached. Wait a moment and try again.";
+  if (e instanceof Anthropic.BadRequestError) return "The request was rejected: " + (e.error?.error?.message || e.message);
+  if (e instanceof Anthropic.APIConnectionError) return "Couldn't reach Anthropic. Check your connection and try again.";
+  if (e instanceof Anthropic.APIError) return `Claude returned an error (${e.status ?? "network"}). Try again.`;
+  return e?.message || "Something went wrong. Try again.";
+}
+
+async function send(text) {
+  text = (text || "").trim();
+  if (!text || busy || !cur) return;
+  const apiKey = getKey();
+  if (!apiKey) { openKeyDialog(); return; }
+
+  $("chatInput").value = "";
+  const messages = buildMessages(text);
+  cur.messages.push({ role: "user", text });
+  const ai = { role: "ai", text: "Thinking…", state: "building", lines: 0 };
+  cur.messages.push(ai);
+  cur.suggestions = [];
+  setBusy(true);
+  $("overlayText").textContent = cur.versions.length ? "Applying changes…" : "Building your app…";
+  renderMsgs();
+
+  const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
+  let streamed = "";
+  let lastRender = 0;
+  try {
+    stream = client.beta.messages.stream({
+      model: MODEL,
+      max_tokens: 64000,
+      output_config: { effort: "medium" },
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      system: [{ type: "text", text: RULES, cache_control: { type: "ephemeral" } }],
+      messages,
+    });
+    stream.on("streamEvent", (event) => {
+      if (event.type === "content_block_start" && event.content_block.type === "fallback") streamed = "";
+      if (event.type !== "content_block_delta" || event.delta.type !== "text_delta") return;
+      streamed += event.delta.text;
+      const now = performance.now();
+      if (now - lastRender < 120) return;
+      lastRender = now;
+      const p = parse(streamed);
+      ai.text = p.summary || "Working on it…";
+      const code = p.html || p.partialHtml || "";
+      ai.lines = code ? code.split("\n").length : 0;
+      if (p.title && !cur.versions.length) { cur.name = p.title; renderCrumb(); }
+      renderMsgs();
+      if (!$("code").hidden) { $("code").textContent = code; $("code").scrollTop = $("code").scrollHeight; }
+    });
+
+    const message = await stream.finalMessage();
+    if (message.stop_reason === "refusal") throw new Error("Claude declined this request. Try describing it differently.");
+    const p = parse(finalText(message));
+    if (!p.html) {
+      throw new Error(message.stop_reason === "max_tokens"
+        ? "The answer was cut short before the code finished. Try a smaller change."
+        : "No app code came back. Try rephrasing.");
+    }
+    if (p.title && !cur.versions.length) cur.name = p.title;
+    cur.versions.push(p.html);
+    Object.assign(ai, { text: p.summary || "Done.", state: null, version: cur.versions.length - 1 });
+    delete ai.lines;
+    cur.suggestions = p.next;
+    viewIdx = cur.versions.length - 1;
+  } catch (e) {
+    const copy = errorCopy(e);
+    const partial = parse(streamed).summary;
+    Object.assign(ai, { text: partial || "I couldn't finish that one.", state: "failed", err: copy });
+    delete ai.lines;
+  } finally {
+    stream = null;
+    cur.updated = Date.now();
+    saveProjects();
+    setBusy(false);
+    renderCrumb(); renderVersions(); showVersion(viewIdx); renderMsgs();
+    if (window.innerWidth <= 820 && ai.version != null) setPane("preview");
+  }
+}
+
+function startNew(text) {
+  text = (text || "").trim();
+  if (!text) return;
+  if (!getKey()) { openKeyDialog(); return; }
+  const p = { id: "p" + Date.now(), name: "New app", updated: Date.now(), versions: [], messages: [], suggestions: [] };
+  projects.push(p);
+  saveProjects();
+  openProject(p);
+  $("homeInput").value = "";
+  send(text);
+}
+
+/* ---------- API key dialog ---------- */
+function openKeyDialog() {
+  $("keyInput").value = getKey();
+  $("keyDlg").showModal();
+  $("keyInput").focus();
+}
+$("keyForm").addEventListener("submit", (e) => {
+  if (e.submitter?.value !== "save") return;
+  const v = $("keyInput").value.trim();
+  if (v) store.set(KEY_STORE, v); else store.del(KEY_STORE);
+  $("keyNotice").hidden = !!getKey();
+});
+$("keyClear").onclick = () => { store.del(KEY_STORE); $("keyInput").value = ""; $("keyNotice").hidden = false; $("keyDlg").close(); };
+$("keyBtn").onclick = openKeyDialog;
+$("keyNoticeBtn").onclick = openKeyDialog;
+
+/* ---------- Wiring ---------- */
+function enterSubmit(ta, fn) {
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); fn(); }
+  });
+}
+$("homeForm").addEventListener("submit", (e) => { e.preventDefault(); startNew($("homeInput").value); });
+enterSubmit($("homeInput"), () => startNew($("homeInput").value));
+$("chatForm").addEventListener("submit", (e) => { e.preventDefault(); send($("chatInput").value); });
+enterSubmit($("chatInput"), () => send($("chatInput").value));
+$("stopBtn").onclick = () => stream?.abort();
+$("goHome").onclick = () => { stream?.abort(); cur = null; renderHome(); };
+$("mChat").onclick = () => setPane("chat");
+$("mPrev").onclick = () => setPane("preview");
+$("tPrev").onclick = () => {
+  $("tPrev").setAttribute("aria-pressed", "true"); $("tCode").setAttribute("aria-pressed", "false");
+  $("stage").hidden = false; $("code").hidden = true;
+};
+$("tCode").onclick = () => {
+  $("tCode").setAttribute("aria-pressed", "true"); $("tPrev").setAttribute("aria-pressed", "false");
+  $("stage").hidden = true; $("code").hidden = false;
+};
+document.querySelectorAll("button[data-w]").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll("button[data-w]").forEach((x) => x.setAttribute("aria-pressed", x === b));
+    $("frame").dataset.w = b.dataset.w;
+  };
+});
+$("verSel").onchange = (e) => { if (e.target.value !== "") { showVersion(+e.target.value); renderMsgs(); } };
+$("reloadBtn").onclick = () => showVersion(viewIdx);
+$("copyBtn").onclick = async () => {
+  const html = cur?.versions[viewIdx];
+  if (!html) return;
+  const label = $("copyBtn").lastChild;
+  try { await navigator.clipboard.writeText(html); label.textContent = "Copied"; }
+  catch {
+    $("tCode").click();
+    const r = document.createRange(); r.selectNodeContents($("code"));
+    const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+    label.textContent = "Selected";
+  }
+  setTimeout(() => { label.textContent = "Copy code"; }, 1600);
+};
+$("dlBtn").onclick = () => {
+  const html = cur?.versions[viewIdx];
+  if (!html) return;
+  const name = (cur.name || "app").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "app";
+  const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+  const a = Object.assign(document.createElement("a"), { href: url, download: name + ".html" });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+renderHome();
+setBusy(false);
