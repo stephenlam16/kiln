@@ -1,9 +1,10 @@
-import Anthropic from "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.9.0/+esm";
+const ANTHROPIC_SDK = "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.9.0/+esm";
+const GOOGLE_SDK = "https://cdn.jsdelivr.net/npm/@google/genai@3.4.0/+esm";
 
 const $ = (id) => document.getElementById(id);
 const STORE = "kiln.projects.v1";
-const KEY_STORE = "kiln.apiKey";
-const MODEL = "claude-opus-5-5";
+const CLAUDE_MODEL = "claude-opus-5-5";
+const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 
 /* ---------- Storage (every access guarded: private windows can throw) ---------- */
 const store = {
@@ -11,7 +12,15 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); return true; } catch { return false; } },
   del(k) { try { localStorage.removeItem(k); } catch {} },
 };
-const getKey = () => store.get(KEY_STORE) || "";
+
+/* ---------- AI provider settings ---------- */
+const PROVIDERS = {
+  google: { label: "Google Gemini", keyStore: "kiln.googleKey", placeholder: "AIza…" },
+  anthropic: { label: "Anthropic Claude", keyStore: "kiln.apiKey", placeholder: "sk-ant-…" },
+};
+const getProvider = () => (store.get("kiln.provider") in PROVIDERS ? store.get("kiln.provider") : "google");
+const getKey = (p = getProvider()) => store.get(PROVIDERS[p].keyStore) || "";
+const getGeminiModel = () => store.get("kiln.geminiModel") || DEFAULT_GEMINI_MODEL;
 
 /* ---------- Example project ---------- */
 const SAMPLE_HTML = `<!doctype html>
@@ -63,7 +72,7 @@ const IDEAS = [
 let projects = loadProjects();
 let cur = null;      // open project
 let viewIdx = 0;     // version on screen
-let stream = null;   // running Claude stream
+let ctl = null;      // AbortController for the running request
 let busy = false;
 
 function loadProjects() {
@@ -95,7 +104,7 @@ function renderHome() {
   $("studioBtns").hidden = true;
   $("home").hidden = false;
   $("studio").hidden = true;
-  $("keyNotice").hidden = !!getKey();
+  refreshNotice();
 
   const ideas = $("ideas");
   ideas.textContent = "";
@@ -282,26 +291,84 @@ function parse(text) {
   return out;
 }
 
-// Text of the final answer. If a fallback model took over mid-answer,
-// keep only what came after the last switch point.
-function finalText(message) {
-  let text = "";
-  for (const block of message.content) {
-    if (block.type === "fallback") text = "";
-    else if (block.type === "text") text += block.text;
+/* Each provider streams the answer through onDelta (and onReset if it has to
+   start the answer over) and resolves with { text, stop }, where stop is
+   "done", "max_tokens" or "refused". Errors are thrown as UserFacingError. */
+class UserFacingError extends Error {}
+
+async function runClaude({ apiKey, messages, signal, onDelta, onReset }) {
+  const { default: Anthropic } = await import(ANTHROPIC_SDK);
+  const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
+  try {
+    const stream = client.beta.messages.stream({
+      model: CLAUDE_MODEL,
+      max_tokens: 64000,
+      output_config: { effort: "medium" },
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      system: [{ type: "text", text: RULES, cache_control: { type: "ephemeral" } }],
+      messages,
+    }, { signal });
+    stream.on("streamEvent", (event) => {
+      if (event.type === "content_block_start" && event.content_block.type === "fallback") onReset();
+      if (event.type === "content_block_delta" && event.delta.type === "text_delta") onDelta(event.delta.text);
+    });
+    const message = await stream.finalMessage();
+    // If a fallback model took over mid-answer, keep only what came after the last switch point.
+    let text = "";
+    for (const block of message.content) {
+      if (block.type === "fallback") text = "";
+      else if (block.type === "text") text += block.text;
+    }
+    const stop = message.stop_reason === "refusal" ? "refused" : message.stop_reason === "max_tokens" ? "max_tokens" : "done";
+    return { text, stop };
+  } catch (e) {
+    if (e instanceof Anthropic.APIUserAbortError) throw new UserFacingError("Stopped.");
+    if (e instanceof Anthropic.AuthenticationError) throw new UserFacingError("Your Anthropic API key was rejected. Check it under API key.");
+    if (e instanceof Anthropic.PermissionDeniedError) throw new UserFacingError("This API key doesn't have access to Claude Opus 5.5.");
+    if (e instanceof Anthropic.RateLimitError) throw new UserFacingError("Rate limit reached. Wait a moment and try again.");
+    if (e instanceof Anthropic.BadRequestError) throw new UserFacingError("The request was rejected: " + (e.error?.error?.message || e.message));
+    if (e instanceof Anthropic.APIConnectionError) throw new UserFacingError("Couldn't reach Anthropic. Check your connection and try again.");
+    if (e instanceof Anthropic.APIError) throw new UserFacingError(`Claude returned an error (${e.status ?? "network"}). Try again.`);
+    throw e;
   }
-  return text;
 }
 
-function errorCopy(e) {
-  if (e instanceof Anthropic.APIUserAbortError) return "Stopped.";
-  if (e instanceof Anthropic.AuthenticationError) return "Your API key was rejected. Check it under API key.";
-  if (e instanceof Anthropic.PermissionDeniedError) return "This API key doesn't have access to that model.";
-  if (e instanceof Anthropic.RateLimitError) return "Rate limit reached. Wait a moment and try again.";
-  if (e instanceof Anthropic.BadRequestError) return "The request was rejected: " + (e.error?.error?.message || e.message);
-  if (e instanceof Anthropic.APIConnectionError) return "Couldn't reach Anthropic. Check your connection and try again.";
-  if (e instanceof Anthropic.APIError) return `Claude returned an error (${e.status ?? "network"}). Try again.`;
-  return e?.message || "Something went wrong. Try again.";
+async function runGemini({ apiKey, messages, signal, onDelta }) {
+  const { GoogleGenAI, ApiError } = await import(GOOGLE_SDK);
+  const ai = new GoogleGenAI({ apiKey });
+  const model = getGeminiModel();
+  const contents = messages.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
+  let text = "";
+  let finish = null;
+  try {
+    const response = await ai.models.generateContentStream({
+      model,
+      contents,
+      config: { systemInstruction: RULES, abortSignal: signal },
+    });
+    for await (const chunk of response) {
+      const t = chunk.text;
+      if (t) { text += t; onDelta(t); }
+      finish = chunk.candidates?.[0]?.finishReason || finish;
+      if (chunk.promptFeedback?.blockReason) finish = "SAFETY";
+    }
+  } catch (e) {
+    if (signal.aborted || e?.name === "AbortError") throw new UserFacingError("Stopped.");
+    if (e instanceof ApiError) {
+      const msg = String(e.message || "");
+      if (e.status === 400 && /api key/i.test(msg)) throw new UserFacingError("Your Google API key was rejected. Check it under API key.");
+      if (e.status === 403) throw new UserFacingError("This Google API key isn't allowed to use the Gemini API. Make sure it comes from Google AI Studio.");
+      if (e.status === 404) throw new UserFacingError(`The model "${model}" wasn't found. Pick another model under API key.`);
+      if (e.status === 429) throw new UserFacingError("Google's rate limit or free quota was reached. Wait a minute, or pick a lighter model under API key.");
+      throw new UserFacingError(`Gemini returned an error (${e.status}). Try again.`);
+    }
+    if (e instanceof TypeError) throw new UserFacingError("Couldn't reach Google. Check your connection and try again.");
+    throw e;
+  }
+  const stop = finish === "MAX_TOKENS" ? "max_tokens"
+    : ["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"].includes(finish) ? "refused" : "done";
+  return { text, stop };
 }
 
 async function send(text) {
@@ -320,23 +387,16 @@ async function send(text) {
   $("overlayText").textContent = cur.versions.length ? "Applying changes…" : "Building your app…";
   renderMsgs();
 
-  const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
+  ctl = new AbortController();
   let streamed = "";
   let lastRender = 0;
   try {
-    stream = client.beta.messages.stream({
-      model: MODEL,
-      max_tokens: 64000,
-      output_config: { effort: "medium" },
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
-      system: [{ type: "text", text: RULES, cache_control: { type: "ephemeral" } }],
-      messages,
-    });
-    stream.on("streamEvent", (event) => {
-      if (event.type === "content_block_start" && event.content_block.type === "fallback") streamed = "";
-      if (event.type !== "content_block_delta" || event.delta.type !== "text_delta") return;
-      streamed += event.delta.text;
+    const run = getProvider() === "anthropic" ? runClaude : runGemini;
+    const result = await run({
+      apiKey, messages, signal: ctl.signal,
+      onReset: () => { streamed = ""; },
+      onDelta: (delta) => {
+      streamed += delta;
       const now = performance.now();
       if (now - lastRender < 120) return;
       lastRender = now;
@@ -347,13 +407,13 @@ async function send(text) {
       if (p.title && !cur.versions.length) { cur.name = p.title; renderCrumb(); }
       renderMsgs();
       if (!$("code").hidden) { $("code").textContent = code; $("code").scrollTop = $("code").scrollHeight; }
+      },
     });
 
-    const message = await stream.finalMessage();
-    if (message.stop_reason === "refusal") throw new Error("Claude declined this request. Try describing it differently.");
-    const p = parse(finalText(message));
+    if (result.stop === "refused") throw new UserFacingError("The AI declined this request. Try describing it differently.");
+    const p = parse(result.text);
     if (!p.html) {
-      throw new Error(message.stop_reason === "max_tokens"
+      throw new UserFacingError(result.stop === "max_tokens"
         ? "The answer was cut short before the code finished. Try a smaller change."
         : "No app code came back. Try rephrasing.");
     }
@@ -364,12 +424,15 @@ async function send(text) {
     cur.suggestions = p.next;
     viewIdx = cur.versions.length - 1;
   } catch (e) {
-    const copy = errorCopy(e);
+    if (!(e instanceof UserFacingError)) console.error(e);
+    const copy = e instanceof UserFacingError ? e.message
+      : /Failed to fetch|import/i.test(String(e?.message)) ? "Couldn't load the AI library. Check your connection and try again."
+      : "Something went wrong. Try again.";
     const partial = parse(streamed).summary;
     Object.assign(ai, { text: partial || "I couldn't finish that one.", state: "failed", err: copy });
     delete ai.lines;
   } finally {
-    stream = null;
+    ctl = null;
     cur.updated = Date.now();
     saveProjects();
     setBusy(false);
@@ -391,18 +454,72 @@ function startNew(text) {
 }
 
 /* ---------- API key dialog ---------- */
+let dlgProvider = getProvider();
+
+function syncKeyDialog() {
+  const p = PROVIDERS[dlgProvider];
+  $("provSel").value = dlgProvider;
+  $("keyInput").value = getKey(dlgProvider);
+  $("keyInput").placeholder = p.placeholder;
+  $("googleHelp").hidden = dlgProvider !== "google";
+  $("anthropicHelp").hidden = dlgProvider !== "anthropic";
+  $("modelRow").hidden = dlgProvider !== "google";
+  $("modelSel").value = getGeminiModel();
+}
 function openKeyDialog() {
-  $("keyInput").value = getKey();
+  dlgProvider = getProvider();
+  syncKeyDialog();
   $("keyDlg").showModal();
   $("keyInput").focus();
 }
+function refreshNotice() {
+  $("keyNotice").hidden = !!getKey();
+  $("providerName").textContent = PROVIDERS[getProvider()].label;
+}
+
+// Fill the model list from Google, keeping only models that can generate text.
+async function loadGeminiModels() {
+  const key = $("keyInput").value.trim();
+  const status = $("modelStatus");
+  if (!key) { status.textContent = "Enter your key first."; return; }
+  status.textContent = "Loading models…";
+  try {
+    const { GoogleGenAI } = await import(GOOGLE_SDK);
+    const ai = new GoogleGenAI({ apiKey: key });
+    const names = [];
+    for await (const m of await ai.models.list()) {
+      if (m.name?.includes("gemini") && (m.supportedActions || []).includes("generateContent")) names.push(m.name.replace(/^models\//, ""));
+    }
+    const keep = $("modelSel").value;
+    $("modelList").textContent = "";
+    for (const n of names.sort().reverse()) $("modelList").append(new Option(n, n));
+    $("modelSel").value = keep;
+    status.textContent = names.length + " models available. Type to filter.";
+  } catch (e) {
+    status.textContent = "Couldn't load models. Check the key.";
+  }
+}
+
+$("provSel").onchange = (e) => {
+  dlgProvider = e.target.value;
+  syncKeyDialog();
+};
+$("modelLoad").onclick = loadGeminiModels;
 $("keyForm").addEventListener("submit", (e) => {
   if (e.submitter?.value !== "save") return;
   const v = $("keyInput").value.trim();
-  if (v) store.set(KEY_STORE, v); else store.del(KEY_STORE);
-  $("keyNotice").hidden = !!getKey();
+  const ks = PROVIDERS[dlgProvider].keyStore;
+  if (v) store.set(ks, v); else store.del(ks);
+  store.set("kiln.provider", dlgProvider);
+  if (dlgProvider === "google") store.set("kiln.geminiModel", $("modelSel").value.trim() || DEFAULT_GEMINI_MODEL);
+  refreshNotice();
 });
-$("keyClear").onclick = () => { store.del(KEY_STORE); $("keyInput").value = ""; $("keyNotice").hidden = false; $("keyDlg").close(); };
+$("keyClear").onclick = () => {
+  store.del(PROVIDERS[dlgProvider].keyStore);
+  $("keyInput").value = "";
+  refreshNotice();
+  $("keyDlg").close();
+};
 $("keyBtn").onclick = openKeyDialog;
 $("keyNoticeBtn").onclick = openKeyDialog;
 
@@ -416,8 +533,8 @@ $("homeForm").addEventListener("submit", (e) => { e.preventDefault(); startNew($
 enterSubmit($("homeInput"), () => startNew($("homeInput").value));
 $("chatForm").addEventListener("submit", (e) => { e.preventDefault(); send($("chatInput").value); });
 enterSubmit($("chatInput"), () => send($("chatInput").value));
-$("stopBtn").onclick = () => stream?.abort();
-$("goHome").onclick = () => { stream?.abort(); cur = null; renderHome(); };
+$("stopBtn").onclick = () => ctl?.abort();
+$("goHome").onclick = () => { ctl?.abort(); cur = null; renderHome(); };
 $("mChat").onclick = () => setPane("chat");
 $("mPrev").onclick = () => setPane("preview");
 $("tPrev").onclick = () => {

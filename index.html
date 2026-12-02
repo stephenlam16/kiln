@@ -22,7 +22,7 @@
     <button class="btn hide-sm" id="copyBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>Copy code</button>
     <button class="btn primary" id="dlBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 21h16"/></svg>Download</button>
   </span>
-  <button class="btn" id="keyBtn" title="Anthropic API key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 9.2-9.2m-3 3 3 3m-6 0 2 2"/></svg><span class="hide-sm">API key</span></button>
+  <button class="btn" id="keyBtn" title="AI provider and key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 9.2-9.2m-3 3 3 3m-6 0 2 2"/></svg><span class="hide-sm">API key</span></button>
 </header>
 
 <main id="home">
@@ -32,7 +32,7 @@
       <h1>What should we build today?</h1>
       <p class="lede">Type an idea for a web app. Kiln writes it, runs it beside the chat, and keeps every version so you can step back.</p>
     </div>
-    <div class="notice" id="keyNotice" hidden>Kiln uses your own Anthropic API key, kept only in this browser. <button type="button" id="keyNoticeBtn">Add your key</button> to start building.</div>
+    <div class="notice" id="keyNotice" hidden>Kiln uses your own <span id="providerName">Google Gemini</span> API key, kept only in this browser. <button type="button" id="keyNoticeBtn">Add your key</button> to start building.</div>
     <form class="prompt" id="homeForm">
       <label for="homeInput" style="position:absolute;left:-9999px">Describe your app</label>
       <textarea id="homeInput" placeholder="A habit tracker with a weekly heatmap and streak counter…"></textarea>
@@ -97,10 +97,25 @@
 
 <dialog id="keyDlg">
   <form class="dlg" method="dialog" id="keyForm">
-    <h2>Anthropic API key</h2>
-    <p>Kiln calls Claude straight from your browser with your own key. The key is stored only in this browser's local storage and is sent only to api.anthropic.com. Get one from the <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">Claude Console</a>.</p>
-    <label for="keyInput" style="position:absolute;left:-9999px">API key</label>
-    <input id="keyInput" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-…">
+    <h2>AI provider and key</h2>
+    <label for="provSel" class="hint">Provider</label>
+    <select id="provSel" class="btn">
+      <option value="google">Google Gemini</option>
+      <option value="anthropic">Anthropic Claude</option>
+    </select>
+    <p id="googleHelp">Kiln calls Gemini straight from your browser with your own key. Get a free key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>. The key is stored only in this browser and sent only to Google.</p>
+    <p id="anthropicHelp" hidden>Kiln calls Claude Opus 5.5 straight from your browser with your own key. Get one from the <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">Claude Console</a>. The key is stored only in this browser and sent only to Anthropic.</p>
+    <label for="keyInput" class="hint">API key</label>
+    <input id="keyInput" type="password" autocomplete="off" spellcheck="false" placeholder="AIza…">
+    <div id="modelRow" style="display:flex;flex-direction:column;gap:6px">
+      <label for="modelSel" class="hint">Gemini model</label>
+      <div style="display:flex;gap:8px">
+        <input id="modelSel" list="modelList" autocomplete="off" spellcheck="false" placeholder="gemini-3.8-flash">
+        <button class="btn" type="button" id="modelLoad">Load list</button>
+      </div>
+      <datalist id="modelList"></datalist>
+      <span class="hint" id="modelStatus">Flash models are faster and work on the free tier. Pro models are stronger.</span>
+    </div>
     <div class="row">
       <button class="btn" type="button" id="keyClear">Remove key</button>
       <span class="spacer"></span>
