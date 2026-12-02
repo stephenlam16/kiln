@@ -33,10 +33,10 @@ function rpc(f,b){if(!C.u)return Promise.reject(new Error("Kiln Cloud is not set
 return fetch(C.u+"/rest/v1/rpc/"+f,{method:"POST",headers:{apikey:C.k,"Content-Type":"application/json"},body:JSON.stringify(b)})
 .then(function(r){return r.text().then(function(t){if(!r.ok)throw new Error("Kiln Cloud error "+r.status);return t?JSON.parse(t):null})})}
 window.kiln={appId:C.a,db:{
-get:function(k){return rpc("kv_get",{p_app:C.a,p_key:String(k)})},
-set:function(k,v){return rpc("kv_set",{p_app:C.a,p_key:String(k),p_value:v===undefined?null:v})},
-list:function(p){return rpc("kv_list",{p_app:C.a,p_prefix:p?String(p):""}).then(function(r){return r||[]})},
-remove:function(k){return rpc("kv_delete",{p_app:C.a,p_key:String(k)})}}};
+get:function(k){return rpc("kiln_kv_get",{p_app:C.a,p_key:String(k)})},
+set:function(k,v){return rpc("kiln_kv_set",{p_app:C.a,p_key:String(k),p_value:v===undefined?null:v})},
+list:function(p){return rpc("kiln_kv_list",{p_app:C.a,p_prefix:p?String(p):""}).then(function(r){return r||[]})},
+remove:function(k){return rpc("kiln_kv_delete",{p_app:C.a,p_key:String(k)})}}};
 function report(m){try{if(parent!==window)parent.postMessage({kiln:"error",message:String(m).slice(0,600)},"*")}catch(e){}}
 addEventListener("error",function(e){if(e.message)report(e.message+(e.lineno?" (line "+e.lineno+")":""))});
 addEventListener("unhandledrejection",function(e){var r=e.reason;report("Unhandled promise rejection: "+(r&&r.message||r))});

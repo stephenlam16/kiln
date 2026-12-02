@@ -33,7 +33,9 @@ Generated apps run in a sandboxed iframe (`allow-scripts allow-forms allow-modal
 
 Publishing and cloud data use a Supabase project. Without one, Kiln still works and those two features say they aren't set up.
 
-1. Create a Supabase project and run [`supabase/schema.sql`](supabase/schema.sql) in its SQL editor.
+This copy is connected to the `miles-broker` Supabase project, shared to stay on the free plan. Every Kiln table and function starts with `kiln_`, so nothing touches that app's data. To use your own project instead:
+
+1. Run [`supabase/schema.sql`](supabase/schema.sql) in its SQL editor.
 2. Put the project URL and its publishable key in [`config.js`](config.js).
 
 The browser key can only call the schema's functions. The tables have row level security on, no policies and no grants, so nothing reads or writes them directly. Each published app keeps a random secret in the browser that made it, and only that secret can update or unpublish it. Cloud data is public to anyone who has the app, with limits of 5,000 keys per app and 100 KB per value. There is no rate limiting, so don't use it for anything sensitive.

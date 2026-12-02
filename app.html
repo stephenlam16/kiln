@@ -23,7 +23,7 @@
   try {
     if (!cloudReady) throw new Error("This copy of Kiln isn't connected to Kiln Cloud.");
     if (!/^[a-z0-9]{8,32}$/.test(id)) throw new Error("This link is missing the app id.");
-    const rows = await rpc("get_published_app", { p_id: id });
+    const rows = await rpc("kiln_get_published_app", { p_id: id });
     const app = rows && rows[0];
     if (!app) throw new Error("This app doesn't exist or was unpublished.");
     document.title = app.title || "Kiln app";

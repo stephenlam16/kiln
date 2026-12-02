@@ -687,7 +687,7 @@ $("pubGo").onclick = async () => {
   $("pubGo").disabled = true;
   $("pubStatus").textContent = "Publishing…";
   try {
-    await rpc("publish_app", { p_id: p.pub.id, p_secret: p.pub.secret, p_app_id: appIdFor(p), p_title: p.name || "Kiln app", p_html: html });
+    await rpc("kiln_publish_app", { p_id: p.pub.id, p_secret: p.pub.secret, p_app_id: appIdFor(p), p_title: p.name || "Kiln app", p_html: html });
     Object.assign(p.pub, { published: true, version: viewIdx + 1, at: Date.now() });
     saveProjects();
     renderPublish();
@@ -708,7 +708,7 @@ $("pubRemove").onclick = async () => {
   if (!confirm("Unpublish this app? The link will stop working for everyone. Its saved data is kept.")) return;
   $("pubStatus").textContent = "Unpublishing…";
   try {
-    await rpc("unpublish_app", { p_id: cur.pub.id, p_secret: cur.pub.secret });
+    await rpc("kiln_unpublish_app", { p_id: cur.pub.id, p_secret: cur.pub.secret });
     cur.pub.published = false;
     saveProjects();
     renderPublish();
